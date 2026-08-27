@@ -23,13 +23,19 @@
 
 ## Description
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+A [Nest](https://github.com/nestjs/nest) TypeScript boilerplate, extended from the official starter with a ready-to-use **Auth & Account** module: register → verify → login → logout for email, phone, and Google SSO.
 
 ## Project setup
 
+Requires a running PostgreSQL instance.
+
 ```bash
 $ npm install
+$ cp .env.example .env   # adjust DATABASE_URL to match your local Postgres user/password
+$ npm run prisma:migrate
 ```
+
+`npm install` also runs `prisma generate` automatically (via `postinstall`), so the Prisma client is ready as soon as dependencies are installed.
 
 ## Compile and run the project
 
@@ -50,11 +56,87 @@ $ npm run start:prod
 # unit tests
 $ npm run test
 
-# e2e tests
+# e2e tests (requires a migrated database — see Project setup)
 $ npm run test:e2e
 
 # test coverage
 $ npm run test:cov
+```
+
+## API docs
+
+Interactive Swagger UI is served at [`/docs`](http://localhost:3000/docs) once the app is running (raw OpenAPI JSON at `/docs-json`) — the docs UI itself sits outside the `/api/v1` prefix, but every documented path includes it. Every `/api/v1/auth` endpoint is documented there with request/response schemas; protected endpoints (`/api/v1/auth/me`, `/api/v1/auth/logout`) accept a bearer token via the "Authorize" button.
+
+## Health check
+
+`GET /health` (deliberately outside the `/api/v1` prefix — infra probes like Kubernetes liveness/readiness checks, load balancers, and uptime monitors expect a stable, unversioned path). Checks database connectivity via Prisma and returns the standard Terminus shape:
+
+```json
+{ "status": "ok", "info": { "database": { "status": "up" } }, "error": {}, "details": { "database": { "status": "up" } } }
+```
+
+Returns `200` when healthy, `503` when the database check fails (e.g. Postgres unreachable). Note that if the database is unreachable *at boot*, the app won't start at all — `PrismaService.onModuleInit` connects eagerly and fails fast — so `/health` reporting `503` specifically covers a database that goes down *after* a successful startup (a restart, network blip, etc.), which is the scenario a liveness probe actually needs to catch.
+
+## Auth & Account module
+
+All routes are served under the global `/api/v1` prefix (set in `main.ts` via `app.setGlobalPrefix('api/v1')`). Endpoints under `/api/v1/auth`, all covering the same shape for each of the three sign-up methods:
+
+| Method | Register | Verify | Login |
+| --- | --- | --- | --- |
+| Email | `POST /api/v1/auth/register/email` | `POST /api/v1/auth/verify/email` | `POST /api/v1/auth/login/email` |
+| Phone | `POST /api/v1/auth/register/phone` | `POST /api/v1/auth/verify/phone` | `POST /api/v1/auth/login/phone` |
+| Google SSO | `POST /api/v1/auth/google` — register/verify/login collapse into a single call, see below | — | — |
+
+Plus: `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout` (both protected), `GET /api/v1/auth/me` (protected, sanity-check endpoint).
+
+**Verification codes**: register endpoints send a 6-digit code via a pluggable `MAIL_SENDER`/`SMS_SENDER` (console-log implementations by default — see `src/modules/mail` and `src/modules/sms`). With `SHOW_DEV_VERIFICATION_CODE=true` (the `.env.example` default), the code is also echoed back as `devCode` in the response so a fresh clone is fully curl-testable without a real email/SMS provider. **Set this to `false` before deploying anywhere real** — it defeats the purpose of verification otherwise.
+
+**Tokens**: a short-lived JWT access token plus an opaque, rotating refresh token, both returned in the JSON response body (not cookies). This was a deliberate choice: this boilerplate may be paired with an SPA, a mobile app, or a server-to-server client, and body-based tokens keep every endpoint curl-testable without CORS/cookie configuration. A browser-only downstream project that wants httpOnly-cookie hardening against XSS can layer that on top — `TokenService` (`src/modules/auth/token.service.ts`) isolates issuance so swapping the transport is a controller-level change.
+
+**Google SSO — client-side flow, backend just verifies.** The frontend uses Google's own SDK (`@react-oauth/google` or Google Identity Services) to sign the user in directly in the browser and gets back a Google **ID token**. The frontend then sends that raw token to the backend:
+
+```
+POST /api/v1/auth/google
+{ "idToken": "<ID token from Google's client-side SDK>" }
+```
+
+The backend verifies the token's signature, expiry, and audience against Google's public keys via `google-auth-library` ([google-token-verifier.service.ts](src/modules/auth/google-token-verifier.service.ts)), extracts the Google account id (`sub`) and email, and calls the same `UsersService.findOrCreateFromOAuth` used for account linking — first sign-in creates the user (`emailVerifiedAt` set immediately, since Google already verified it and reports so via the `email_verified` claim), a returning sign-in just logs in. Returns the same `AuthResponseDto` shape (`{ accessToken, refreshToken, user }`) as every other login endpoint.
+
+There is **no server-side redirect and no authorization-code exchange** — this is deliberately not the OAuth "Authorization Code" flow, so there's no callback URL to register and no client secret needed server-side. Only `GOOGLE_CLIENT_ID` is required in `.env` (used as the expected `audience` when verifying the token); leave it blank to disable Google SSO locally — the app still boots fine and the other two methods work. In Google Cloud Console, under the OAuth Client's **Authorized JavaScript origins**, add your frontend's origin (e.g. `http://localhost:3000` for a React dev server) — no Authorized redirect URI is needed for this flow.
+
+**Rate limiting**: not implemented yet on `/api/v1/auth/login/*` and `/api/v1/auth/verify/*` — a TODO for `@nestjs/throttler` before any real deployment.
+
+**Phone numbers** are validated as real E.164 numbers (`class-validator`'s `@IsPhoneNumber`), so placeholder numbers like `+15551234567` (fictional `555` area code) will be rejected — use a plausible real number pattern (e.g. `+14155552671`) when testing locally.
+
+### Manual walkthrough (email)
+
+```bash
+curl -X POST localhost:3000/api/v1/auth/register/email -H 'Content-Type: application/json' \
+  -d '{"email":"a@example.com","password":"Passw0rd!"}'
+# -> { "message": "...", "devCode": "123456" }
+
+curl -X POST localhost:3000/api/v1/auth/verify/email -H 'Content-Type: application/json' \
+  -d '{"email":"a@example.com","code":"123456"}'
+
+curl -X POST localhost:3000/api/v1/auth/login/email -H 'Content-Type: application/json' \
+  -d '{"email":"a@example.com","password":"Passw0rd!"}'
+# -> { "accessToken": "...", "refreshToken": "...", "user": {...} }
+
+curl localhost:3000/api/v1/auth/me -H "Authorization: Bearer $ACCESS_TOKEN"
+
+curl -X POST localhost:3000/api/v1/auth/refresh -H 'Content-Type: application/json' \
+  -d "{\"refreshToken\":\"$REFRESH_TOKEN\"}"
+
+curl -X POST localhost:3000/api/v1/auth/logout -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' -d "{\"refreshToken\":\"$REFRESH_TOKEN\"}"
+```
+
+The phone flow is identical, against `/api/v1/auth/register/phone` etc. with `{"phone": "+14155552671", "password": "..."}`. Google SSO isn't curl-testable end-to-end either — it needs a real ID token minted by Google's client-side SDK in an actual browser session — but once your frontend has one:
+
+```bash
+curl -X POST localhost:3000/api/v1/auth/google -H 'Content-Type: application/json' \
+  -d '{"idToken":"<paste the ID token from the frontend>"}'
+# -> { "accessToken": "...", "refreshToken": "...", "user": {...} }
 ```
 
 ## Deployment
